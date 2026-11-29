@@ -1,4 +1,5 @@
 import warnings
+from math import comb
 
 import numpy as np
 import pandas as pd
@@ -38,7 +39,9 @@ with st.sidebar:
                      not (target in leaky and c in leaky)]
     num_feats = st.multiselect("Numeric features",
                                [c for c in num_cols if c != target], default_feats)
-    cat_feats = st.multiselect("Categorical features (one-hot encoded)", cat_cols, [])
+    # Default (0/1) can be used as a feature when it isn't the target; it is one-hot encoded
+    cat_options = cat_cols + (["Default"] if target != "Default" else [])
+    cat_feats = st.multiselect("Categorical features (one-hot encoded)", cat_options, [])
 
     model_type = st.radio("Model", MODELS)
     degree = 1
@@ -46,17 +49,18 @@ with st.sidebar:
         degree = st.slider("Polynomial degree", 2, 3, 2)
     alpha = 0.0
     if "Lasso" in model_type:
-        alpha = st.select_slider(
-            "Lambda (λ, called alpha in sklearn)",
-            options=[0.0001, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0],
-            value=0.01)
+        alpha = st.number_input("Lambda (λ, called alpha in sklearn)", min_value=0.0001,
+                                value=0.442, step=0.01, format="%.4f")
 
     st.divider()
-    test_size = st.slider("Test set size", 0.1, 0.4, 0.2, 0.05)
+    test_size = st.slider("Test set size", 0.1, 0.4, 0.3, 0.05)
+    seed = int(st.number_input("Split seed (random_state)", value=6021, step=1,
+                               help="Used for the row sample and the train/test split."))
     n_rows = st.select_slider("Rows used (random sample)",
                               options=[5000, 10000, 20000, 50000, len(df)], value=20000,
                               help="Smaller samples train much faster, especially for Lasso + polynomial.")
     cv_folds = st.slider("Cross-validation folds", 3, 10, 5)
+    cv_seed = int(st.number_input("CV fold seed (KFold random_state)", value=123, step=1))
 
 if not num_feats and not cat_feats:
     st.warning("Pick at least one feature in the sidebar.")
@@ -65,18 +69,22 @@ if not num_feats and not cat_feats:
 
 # ====================================================================== modeling
 def build_pipeline(model_type, degree, alpha, num_feats, cat_feats):
-    """Polynomial terms (numeric only) -> scale -> model. Categoricals are one-hot."""
-    numeric_steps = []
-    if "Polynomial" in model_type:
-        numeric_steps.append(("poly", PolynomialFeatures(degree=degree, include_bias=False)))
-    numeric_steps.append(("scale", StandardScaler()))
-
+    """Scale numeric + one-hot categoricals -> (polynomial terms of ALL columns) -> model."""
     prep = ColumnTransformer([
-        ("num", Pipeline(numeric_steps), num_feats),
-        ("cat", OneHotEncoder(drop="first", handle_unknown="ignore"), cat_feats),
-    ])
-    model = Lasso(alpha=alpha, max_iter=5000) if "Lasso" in model_type else LinearRegression()
-    return Pipeline([("prep", prep), ("model", model)])
+        ("numeric", StandardScaler(), num_feats),
+        ("categorical", OneHotEncoder(drop="first", handle_unknown="ignore"), cat_feats),
+    ], verbose_feature_names_out=False)
+    steps = [("preprocessing", prep)]
+    if "Polynomial" in model_type:
+        steps.append(("poly", PolynomialFeatures(degree=degree, include_bias=False)))
+    steps.append(("model", Lasso(alpha=alpha) if "Lasso" in model_type else LinearRegression()))
+    return Pipeline(steps)
+
+
+def n_terms(num_feats, cat_feats, degree):
+    """How many columns the model will see (used to block huge polynomial models)."""
+    p = len(num_feats) + sum(df[c].nunique() - 1 for c in cat_feats)
+    return int(comb(p + degree, degree) - 1) if degree > 1 else p
 
 
 def adjusted_r2(r2, n, p):
@@ -84,25 +92,28 @@ def adjusted_r2(r2, n, p):
 
 
 @st.cache_data(show_spinner="Training model...")
-def fit(target, num_feats, cat_feats, model_type, degree, alpha, test_size, n_rows, cv_folds):
-    data = df.sample(n=min(n_rows, len(df)), random_state=42)
+def fit(target, num_feats, cat_feats, model_type, degree, alpha, test_size, n_rows, cv_folds,
+        seed, cv_seed):
+    # All rows -> use the data in its original order (same as a notebook that doesn't sample)
+    data = df if n_rows >= len(df) else df.sample(n=n_rows, random_state=seed)
     X = data[list(num_feats) + list(cat_feats)]
     y = data[target]
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=42)
+        X, y, test_size=test_size, random_state=seed)
 
     pipe = build_pipeline(model_type, degree, alpha, list(num_feats), list(cat_feats))
 
     # Cross-validation on the TRAINING set only
-    cv = KFold(n_splits=cv_folds, shuffle=True, random_state=42)
+    cv = KFold(n_splits=cv_folds, shuffle=True, random_state=cv_seed)
     cv_rmse = -cross_val_score(pipe, X_train, y_train, cv=cv,
                                scoring="neg_root_mean_squared_error")
 
     pipe.fit(X_train, y_train)
     pred_train, pred_test = pipe.predict(X_train), pipe.predict(X_test)
 
-    names = pipe.named_steps["prep"].get_feature_names_out()
-    names = [n.replace("num__", "").replace("cat__", "") for n in names]
+    names = pipe.named_steps["preprocessing"].get_feature_names_out()
+    if "poly" in pipe.named_steps:
+        names = pipe.named_steps["poly"].get_feature_names_out(names)
     coefs = pd.DataFrame({"Feature": names, "Coefficient": pipe.named_steps["model"].coef_})
     p = int((coefs["Coefficient"] != 0).sum())  # predictors actually used
 
@@ -114,7 +125,7 @@ def fit(target, num_feats, cat_feats, model_type, degree, alpha, test_size, n_ro
         "RMSE": [np.sqrt(mean_squared_error(y_train, pred_train)),
                  np.sqrt(mean_squared_error(y_test, pred_test))],
         f"Mean CV RMSE ({cv_folds}-fold)": [cv_rmse.mean(), np.nan],
-        "SD CV RMSE": [cv_rmse.std(), np.nan],
+        "SD CV RMSE": [cv_rmse.std(ddof=1), np.nan],  # sample SD
     })
     return dict(
         metrics=metrics, coefs=coefs, p=p,
@@ -124,8 +135,13 @@ def fit(target, num_feats, cat_feats, model_type, degree, alpha, test_size, n_ro
     )
 
 
+if n_terms(num_feats, cat_feats, degree) > 1500:
+    st.warning(f"Degree {degree} with these features creates "
+               f"{n_terms(num_feats, cat_feats, degree):,} terms, which is too large to fit "
+               "here. Lower the degree or use fewer features.")
+    st.stop()
 res = fit(target, tuple(num_feats), tuple(cat_feats), model_type, degree, alpha,
-          test_size, n_rows, cv_folds)
+          test_size, n_rows, cv_folds, seed, cv_seed)
 m = res["metrics"]
 
 # ====================================================================== headline
@@ -167,7 +183,7 @@ with tab_coef:
     fig.update_layout(height=max(350, 22 * len(top)), yaxis_title="", legend_title="")
     st.plotly_chart(fig, width="stretch", theme=None)
 
-    st.caption(f"Intercept: {res['intercept']:.4f}. Numeric features are standardized, "
+    st.caption(f"Intercept: {res['intercept']:.4f}. Numeric features are standardized (before any polynomial terms are made), "
                "so each coefficient is the change in the target for a 1-SD change in that feature.")
     st.dataframe(coefs[["Feature", "Coefficient"]], hide_index=True, width="stretch")
 
@@ -231,7 +247,7 @@ with tab_compare:
             d = max(degree, 2) if "Polynomial" in mt else 1
             a = (alpha if alpha else 0.01) if "Lasso" in mt else 0.0
             r = fit(target, tuple(num_feats), tuple(cat_feats), mt, d, a,
-                    test_size, n_rows, cv_folds)
+                    test_size, n_rows, cv_folds, seed, cv_seed)
             mm = r["metrics"]
             rows.append({"Model": mt, "Terms used": r["p"],
                          "Train R²": mm.loc[0, "R²"], "Test R²": mm.loc[1, "R²"],
