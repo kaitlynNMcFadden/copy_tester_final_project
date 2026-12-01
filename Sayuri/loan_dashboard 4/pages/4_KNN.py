@@ -60,9 +60,11 @@ def split(num_feats, cat_feats, test_size, n_rows):
 
 def build_pipeline(num_feats, cat_feats):
     # KNN uses distances, so numeric features must be on the same scale
+    # drop="if_binary": KNN has no coefficients, so there is no multicollinearity to avoid.
+    # Only 2-level variables (Yes/No) lose one column, so they don't count double in the distance.
     prep = ColumnTransformer([
         ("num", StandardScaler(), list(num_feats)),
-        ("cat", OneHotEncoder(drop="first", handle_unknown="ignore"), list(cat_feats)),
+        ("cat", OneHotEncoder(drop="if_binary", handle_unknown="ignore"), list(cat_feats)),
     ])
     return Pipeline([("prep", prep), ("knn", KNeighborsClassifier())])
 
@@ -146,7 +148,8 @@ st.info("**Standardized:** numeric features are scaled to mean 0, SD 1 with `Sta
         "before computing distances, so large-valued variables like Income can't dominate. "
         "The scaler is part of the pipeline, so in every CV fold it is fit on the training "
         "part only (no leakage into the validation fold or test set). Categorical variables "
-        "become 0/1 dummy columns.")
+        "become 0/1 dummy columns (one column per level; Yes/No variables get a single column "
+        "so they don't count double in the distance).")
 
 st.success(f"**Best model (lowest CV balanced error):** K = {best_k}, {best_metric} distance, "
            f"{best_weight} voting. CV balanced error = {best_row['cv_balanced_error']:.3f}")
