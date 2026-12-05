@@ -8,4 +8,4 @@ The pdf named "DS6021_FinalProject" is presentation slide.
 The pdf named "AI Disclosure" is the document describing how generative AI was used for this project. 
 
 The app was done using Streamlit. 
-Link to access the app: 
+Link to access the app: https://ds6021finalproject-ejryybgapp8cfdljvqutnjb.streamlit.app/
