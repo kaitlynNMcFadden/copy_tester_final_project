@@ -1,10 +1,14 @@
 """Shared helpers used by every page: data loading, cleaning, and styling."""
+from pathlib import Path
+
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.io as pio
 import streamlit as st
 
-DATA_PATH = "data/Loan_default.csv"
+# Build the path from this file's location, so it works no matter which folder
+# `streamlit run` is started from (Streamlit Cloud runs from the repo root)
+DATA_PATH = Path(__file__).parent / "data" / "Loan_default.csv"
 TARGET = "Default"
 
 # Colors used everywhere for the two outcome groups
